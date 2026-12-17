@@ -29,6 +29,7 @@ type ToolState = {
   id: string
   hash: string
   count: number
+  lastMessageID: string
 }
 
 type ChannelState = {
@@ -130,12 +131,16 @@ export class LoopGuard {
     private readonly now: () => number = Date.now,
   ) {}
 
-  recordToolCall(sessionID: string, id: string, input: unknown) {
+  recordToolCall(sessionID: string, id: string, input: unknown, messageID = "") {
     if (!this.config.enabled || !sessionID) return
     const hash = toolCallHash(id, input)
     const previous = this.toolStates.get(sessionID)
-    const count = previous && previous.id === id && previous.hash === hash ? previous.count + 1 : 1
-    this.toolStates.set(sessionID, { id, hash, count })
+    const same = previous?.id === id && previous?.hash === hash
+    // Several identical calls inside one assistant step (e.g. a parallel
+    // batch) count as one occurrence. Repetition only accumulates across steps.
+    if (same && messageID && previous?.lastMessageID === messageID) return
+    const count = same && previous ? previous.count + 1 : 1
+    this.toolStates.set(sessionID, { id, hash, count, lastMessageID: messageID })
     if (count >= this.config.toolRepeats) {
       this.trigger(sessionID, "tool", `同一ツール「${id}」を同じ入力で${count}回連続呼び出し`, "nudge")
     }

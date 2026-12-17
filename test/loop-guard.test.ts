@@ -57,6 +57,18 @@ describe("tool call loop detection", () => {
     expect(guard.consumePending("s1")).toBeUndefined()
   })
 
+  test("multiple identical calls inside one step count once", () => {
+    const { guard, detections } = setup()
+    guard.recordToolCall("s1", "read", { path: "a.ts" }, "m1")
+    guard.recordToolCall("s1", "read", { path: "a.ts" }, "m1")
+    guard.recordToolCall("s1", "read", { path: "a.ts" }, "m1")
+    expect(detections).toHaveLength(0)
+    guard.recordToolCall("s1", "read", { path: "a.ts" }, "m2")
+    expect(detections).toHaveLength(0)
+    guard.recordToolCall("s1", "read", { path: "a.ts" }, "m3")
+    expect(detections).toHaveLength(1)
+  })
+
   test("resets on a different tool or different input", () => {
     const { guard, detections } = setup()
     guard.recordToolCall("s1", "read", { path: "a.ts" })

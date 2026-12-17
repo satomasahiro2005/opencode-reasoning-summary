@@ -54,7 +54,7 @@ For local development, point `package` at the checkout directory instead.
 | `maxSummaryChars` | `800` | Maximum displayed summary length. |
 | `loopGuard` | `true` | Enable the loop guard. |
 | `loopGuardInterrupt` | `true` | Interrupt in-stream reasoning/output loops, then resume with a corrective steering message. Set to `false` to use the next-request hook nudge instead. |
-| `loopGuardToolRepeats` | `3` | Consecutive identical tool calls that trigger a loop detection (nudge). |
+| `loopGuardToolRepeats` | `4` | Consecutive identical tool calls across separate assistant steps that trigger a loop detection (nudge). Multiple identical calls inside one step count once. |
 | `loopGuardTokenRepeats` | `8` | Repeats of a short trailing pattern that trigger a detection for reasoning (`>= 8` in visible output and at least 96 characters). |
 | `loopGuardReasoningRepeats` | `4` | Occurrences of the same trailing text window that trigger detection (reasoning and visible output). |
 | `loopGuardReasoningWindowChars` | `80` | Size of the repeated text window. |
@@ -68,7 +68,7 @@ For local development, point `package` at the checkout directory instead.
 
 The loop guard watches these signals:
 
-1. **Repeated tool calls** — the same tool with the same input (key-order independent) is called `loopGuardToolRepeats` times in a row. Action: `nudge`.
+1. **Repeated tool calls** — the same tool with the same input (key-order independent) is called `loopGuardToolRepeats` times in a row across separate assistant steps. Multiple identical calls inside one assistant step (for example a parallel batch) count once. Action: `nudge`.
 2. **Reasoning repetition** — reasoning output repeats the same text window `loopGuardReasoningRepeats` times, or ends with the same short token pattern repeated `loopGuardTokenRepeats` times. Action: `interrupt` (or `nudge` when `loopGuardInterrupt` is `false`).
 3. **Output repetition** — visible assistant output repeats the same text window, or ends with a repeated short pattern (stricter thresholds; pure punctuation separators are ignored). Action: `interrupt` (or `nudge`).
 4. **Summarizer flag** — the summarizer is instructed to prefix its output with `LOOP:` when the reasoning is clearly going in circles. The marker is stripped before display. Action: `nudge`.

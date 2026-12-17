@@ -225,7 +225,7 @@ export default Plugin.define({
       {
         enabled: options.loopGuard !== false,
         interrupt: options.loopGuardInterrupt !== false,
-        toolRepeats: optionNumber("loopGuardToolRepeats", 3, 2),
+        toolRepeats: optionNumber("loopGuardToolRepeats", 4, 2),
         reasoningRepeats: optionNumber("loopGuardReasoningRepeats", 4, 2),
         reasoningWindowChars: optionNumber("loopGuardReasoningWindowChars", 80, 20),
         reasoningMaxChars: optionNumber("loopGuardReasoningMaxChars", 12_000, 1_000),
@@ -483,7 +483,7 @@ export default Plugin.define({
             const callID = String(data.id ?? "")
             const toolName = toolNames.get(callID) ?? callID
             toolNames.delete(callID)
-            loopGuard.recordToolCall(data.sessionID, toolName, data.input)
+            loopGuard.recordToolCall(data.sessionID, toolName, data.input, String(data.assistantMessageID ?? ""))
             continue
           }
           if (

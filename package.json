@@ -1,6 +1,6 @@
 {
   "name": "opencode-reasoning-summary",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "OpenCode V2 plugin that live-summarizes a reasoning model's thinking with a separate model, shows it above the composer, and guards against runaway loops.",
   "type": "module",
   "license": "MIT",
