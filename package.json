@@ -1,0 +1,41 @@
+{
+  "name": "opencode-reasoning-summary",
+  "version": "0.1.0",
+  "description": "OpenCode V2 plugin that live-summarizes a reasoning model's thinking with a separate model, shows it above the composer, and guards against runaway loops.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Masahiro Sato",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/satomasahiro2005/opencode-reasoning-summary.git"
+  },
+  "homepage": "https://github.com/satomasahiro2005/opencode-reasoning-summary#readme",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "reasoning",
+    "thinking",
+    "summary",
+    "tui",
+    "loop-guard"
+  ],
+  "exports": {
+    ".": "./index.ts",
+    "./tui": "./tui.tsx",
+    "./rpc": "./rpc.ts"
+  },
+  "files": [
+    "index.ts",
+    "loop-guard.ts",
+    "rpc.ts",
+    "tui.tsx",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@opencode/plugin": ">=2.5.0"
+  }
+}
