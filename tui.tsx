@@ -90,6 +90,19 @@ export default Plugin.define({
         return `思考中 · ${elapsed()}秒`
       }
 
+      const alertText = () => {
+        const a = alert()
+        if (!a) return ""
+        const prefix = `ループ検出 · ${a.detail} — `
+        if (a.phase === "detected") {
+          return prefix + (a.action === "interrupt" ? "実行を中断します" : "次回のモデル呼び出しで修正プロンプトを注入")
+        }
+        if (a.phase === "applied") {
+          return prefix + (a.action === "interrupt" ? "実行を中断し、修正プロンプトを送信しました" : "修正プロンプトを注入しました")
+        }
+        return prefix + (a.action === "interrupt" ? "自動中断に失敗しました" : "修正プロンプトの注入に失敗しました")
+      }
+
       const detail = () => {
         const s = state()
         if (!s) return ""
@@ -113,7 +126,7 @@ export default Plugin.define({
             </Show>
             <Show when={alertVisible()}>
               <text wrapMode="word" fg={warning()}>
-                {`ループ検出 · ${alert()?.detail ?? ""} — ${alert()?.phase === "injected" ? "修正プロンプトを注入しました" : "次回のモデル呼び出しで修正プロンプトを注入"}`}
+                {alertText()}
               </text>
             </Show>
           </box>

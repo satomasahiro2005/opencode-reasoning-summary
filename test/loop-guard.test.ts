@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   buildLoopGuardPrompt,
+  findRepeatedSuffix,
   LoopGuard,
   parseSummaryLoopFlag,
   toolCallHash,
@@ -11,10 +12,12 @@ import {
 function makeConfig(overrides: Partial<LoopGuardConfig> = {}): LoopGuardConfig {
   return {
     enabled: true,
+    interrupt: true,
     toolRepeats: 3,
     reasoningRepeats: 4,
     reasoningWindowChars: 80,
     reasoningMaxChars: 12_000,
+    tokenRepeats: 8,
     cooldownMs: 20_000,
     maxPerSession: 5,
     pendingTtlMs: 30_000,
@@ -117,6 +120,64 @@ describe("reasoning repetition detection", () => {
     }
     expect(first).toBeGreaterThan(0)
     expect(detections.length).toBe(first)
+  })
+})
+
+describe("token-level and output repetition", () => {
+  test("detects the same token repeated in reasoning and requests an interrupt", () => {
+    const { guard, detections, advance } = setup()
+    for (let i = 0; i < 6; i++) {
+      advance(500)
+      guard.recordReasoning("s1", "の".repeat(8))
+    }
+    const found = detections.find((d) => d.detection.kind === "reasoning")
+    expect(found).toBeDefined()
+    expect(found?.detection.action).toBe("interrupt")
+    expect(found?.detection.detail).toContain("トークン")
+    expect(guard.pendingFor("s1")).toBeUndefined()
+  })
+
+  test("falls back to a nudge when interrupt is disabled", () => {
+    const { guard, detections, advance } = setup({ interrupt: false })
+    for (let i = 0; i < 6; i++) {
+      advance(500)
+      guard.recordReasoning("s1", "の".repeat(8))
+    }
+    const found = detections.find((d) => d.detection.kind === "reasoning")
+    expect(found?.detection.action).toBe("nudge")
+    expect(guard.pendingFor("s1")?.action).toBe("nudge")
+  })
+
+  test("detects repeated output tokens", () => {
+    const { guard, detections, advance } = setup()
+    for (let i = 0; i < 4; i++) {
+      advance(500)
+      guard.recordText("s1", "テスト".repeat(10))
+    }
+    const found = detections.find((d) => d.detection.kind === "text")
+    expect(found).toBeDefined()
+    expect(found?.detection.action).toBe("interrupt")
+    expect(found?.detection.detail).toContain("出力")
+  })
+
+  test("ignores decorative separators in output", () => {
+    const { guard, detections, advance } = setup()
+    for (let i = 0; i < 25; i++) {
+      advance(500)
+      guard.recordText("s1", "=".repeat(20))
+    }
+    expect(detections).toHaveLength(0)
+  })
+
+  test("detects a repeated short phrase in reasoning via findRepeatedSuffix", () => {
+    const loop = findRepeatedSuffix("i will check it ".repeat(4), {
+      maxPeriod: 80,
+      minRepeats: 4,
+      minChars: 40,
+    })
+    expect(loop).toBeDefined()
+    expect(loop?.period).toBe("i will check it ".length)
+    expect(loop?.count).toBeGreaterThanOrEqual(4)
   })
 })
 

@@ -23,9 +23,10 @@ const loopEventSchema = {
     kind: { type: "string" },
     detail: { type: "string" },
     at: { type: "number" },
+    action: { type: "string" },
     phase: { type: "string" },
   },
-  required: ["sessionID", "kind", "detail", "at", "phase"],
+  required: ["sessionID", "kind", "detail", "at", "action", "phase"],
   additionalProperties: false,
 } as const
 
@@ -67,8 +68,9 @@ export type ReasoningSummaryState = {
 
 export type ReasoningSummaryLoop = {
   sessionID: string
-  kind: "tool" | "reasoning" | "summary"
+  kind: "tool" | "reasoning" | "text" | "summary"
   detail: string
   at: number
-  phase: "detected" | "injected"
+  action: "nudge" | "interrupt"
+  phase: "detected" | "applied" | "failed"
 }

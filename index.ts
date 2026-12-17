@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin"
-import { buildLoopGuardPrompt, LoopGuard, parseSummaryLoopFlag } from "./loop-guard.ts"
+import { buildLoopGuardPrompt, LoopGuard, parseSummaryLoopFlag, type LoopDetection } from "./loop-guard.ts"
 import { ReasoningSummaryRpc, type ReasoningSummaryState } from "./rpc.ts"
 
 type ModelRef = { providerID: string; id: string }
@@ -28,6 +28,8 @@ const REASONING_EVENTS = [
   "session.reasoning.started",
   "session.reasoning.delta",
   "session.reasoning.ended",
+  "session.text.started",
+  "session.text.delta",
   "session.execution.started",
   "session.execution.interrupted",
   "session.execution.failed",
@@ -117,6 +119,7 @@ export default Plugin.define({
       return Number.isFinite(value) && value >= min ? value : fallback
     }
 
+    const loopGuardPrompt = optionString("loopGuardPrompt", "")
     const primary = parseModel(optionString("model", "opencode/deepseek-v4.1-flash-free"))
     const fallbackRaw = parseModel(optionString("fallbackModel", ""))
     const fallback = fallbackRaw && modelKey(fallbackRaw) !== (primary ? modelKey(primary) : "") ? fallbackRaw : undefined
@@ -170,32 +173,75 @@ export default Plugin.define({
       },
     })
 
+    const interrupting = new Set<string>()
+    const emitLoop = (
+      sessionID: string,
+      detection: LoopDetection,
+      phase: "detected" | "applied" | "failed",
+      at = Date.now(),
+    ) => {
+      void registration.events
+        .emit("loop", {
+          sessionID,
+          kind: detection.kind,
+          detail: detection.detail,
+          at,
+          action: detection.action,
+          phase,
+        })
+        .catch(() => {})
+    }
+
+    const interruptAndCorrect = async (sessionID: string, detection: LoopDetection) => {
+      if (interrupting.has(sessionID)) return
+      interrupting.add(sessionID)
+      try {
+        // Stop the runaway generation first, then resume with a synthetic
+        // steering message so the model receives the correction immediately.
+        await ctx.session.interrupt({ sessionID, resume: false })
+        await ctx.session.synthetic({
+          sessionID,
+          text: buildLoopGuardPrompt(detection.detail, loopGuardPrompt),
+          description: "ループガード: 繰り返しを中断して修正を指示",
+          metadata: {
+            source: "reasoning-summary.loop-guard",
+            kind: detection.kind,
+            detail: detection.detail,
+            at: detection.at,
+          },
+          delivery: "steer",
+          resume: true,
+        })
+        emitLoop(sessionID, detection, "applied")
+      } catch (err) {
+        console.error("[reasoning-summary] failed to interrupt loop:", err)
+        emitLoop(sessionID, detection, "failed")
+      } finally {
+        interrupting.delete(sessionID)
+      }
+    }
+
     const loopGuard = new LoopGuard(
       {
         enabled: options.loopGuard !== false,
+        interrupt: options.loopGuardInterrupt !== false,
         toolRepeats: optionNumber("loopGuardToolRepeats", 3, 2),
         reasoningRepeats: optionNumber("loopGuardReasoningRepeats", 4, 2),
         reasoningWindowChars: optionNumber("loopGuardReasoningWindowChars", 80, 20),
         reasoningMaxChars: optionNumber("loopGuardReasoningMaxChars", 12_000, 1_000),
+        tokenRepeats: optionNumber("loopGuardTokenRepeats", 8, 3),
         cooldownMs: optionNumber("loopGuardCooldownMs", 20_000, 0),
         maxPerSession: optionNumber("loopGuardMaxPerSession", 5, 1),
         pendingTtlMs: optionNumber("loopGuardPendingTtlMs", 30_000, 1_000),
-        prompt: optionString("loopGuardPrompt", ""),
+        prompt: loopGuardPrompt,
       },
       (sessionID, detection) => {
-        void registration.events
-          .emit("loop", {
-            sessionID,
-            kind: detection.kind,
-            detail: detection.detail,
-            at: detection.at,
-            phase: "detected",
-          })
-          .catch(() => {})
+        emitLoop(sessionID, detection, "detected", detection.at)
+        if (detection.action === "interrupt") void interruptAndCorrect(sessionID, detection)
       },
     )
 
-    // Inject the pending correction into the next outgoing model request only.
+    // Inject a pending nudge into the next outgoing model request only.
     // Nothing is persisted to the session transcript.
     const hookRegistration = loopGuard.config.enabled
       ? await ctx.session.hook("context", (event) => {
@@ -205,15 +251,7 @@ export default Plugin.define({
             type: "text",
             text: buildLoopGuardPrompt(detection.detail, loopGuard.config.prompt),
           })
-          void registration.events
-            .emit("loop", {
-              sessionID: event.sessionID,
-              kind: detection.kind,
-              detail: detection.detail,
-              at: Date.now(),
-              phase: "injected",
-            })
-            .catch(() => {})
+          emitLoop(event.sessionID, detection, "applied")
         })
       : undefined
 
@@ -420,6 +458,15 @@ export default Plugin.define({
             loopGuard.resetTurn(data.sessionID)
             continue
           }
+          if (event.type === "session.text.started") {
+            loopGuard.startText(data.sessionID)
+            continue
+          }
+          if (event.type === "session.text.delta") {
+            const delta = typeof data.delta === "string" ? data.delta : ""
+            if (delta) loopGuard.recordText(data.sessionID, delta)
+            continue
+          }
           if (event.type === "session.tool.input.started") {
             const callID = String(data.id ?? "")
             const name = String(data.name ?? "")
@@ -503,6 +550,7 @@ export default Plugin.define({
       latestBySession.clear()
       modelBackoff.clear()
       toolNames.clear()
+      interrupting.clear()
       await hookRegistration?.dispose()
       await registration.dispose()
     }

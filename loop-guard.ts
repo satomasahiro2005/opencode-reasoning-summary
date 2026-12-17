@@ -1,19 +1,24 @@
 import { createHash } from "node:crypto"
 
-export type LoopKind = "tool" | "reasoning" | "summary"
+export type LoopKind = "tool" | "reasoning" | "text" | "summary"
+export type LoopAction = "nudge" | "interrupt"
+export type StreamChannel = "reasoning" | "text"
 
 export type LoopDetection = {
   kind: LoopKind
   detail: string
   at: number
+  action: LoopAction
 }
 
 export type LoopGuardConfig = {
   enabled: boolean
+  interrupt: boolean
   toolRepeats: number
   reasoningRepeats: number
   reasoningWindowChars: number
   reasoningMaxChars: number
+  tokenRepeats: number
   cooldownMs: number
   maxPerSession: number
   pendingTtlMs: number
@@ -26,7 +31,7 @@ type ToolState = {
   count: number
 }
 
-type ReasoningState = {
+type ChannelState = {
   text: string
   checkedLength: number
   lastCheckedAt: number
@@ -42,9 +47,43 @@ function stableStringify(value: unknown): string {
     .join(",")}}`
 }
 
+function normalizeStreamText(text: string) {
+  return text.toLowerCase().replace(/\s+/g, " ")
+}
+
+function channelKey(sessionID: string, channel: StreamChannel) {
+  return `${sessionID}\u0000${channel}`
+}
+
 /** Hash of a tool id and a key-order-independent form of its input. */
 export function toolCallHash(id: string, input: unknown) {
   return createHash("sha256").update(id).update("\0").update(stableStringify(input)).digest("hex")
+}
+
+/**
+ * Find a short pattern that repeats at the end of `text` (a token-level loop).
+ * `text` should already be normalized. Returns the smallest period found.
+ */
+export function findRepeatedSuffix(
+  text: string,
+  options: { maxPeriod: number; minRepeats: number; minChars: number; ignorePurePunctuation?: boolean },
+) {
+  const { maxPeriod, minRepeats, minChars, ignorePurePunctuation = false } = options
+  const probe = text.slice(-Math.max(minChars, maxPeriod * minRepeats))
+  for (let period = 1; period <= maxPeriod; period++) {
+    if (probe.length < period * minRepeats) break
+    const unit = probe.slice(-period)
+    if (!unit.trim()) continue
+    if (ignorePurePunctuation && !/[\p{L}\p{N}]/u.test(unit)) continue
+    let count = 0
+    let end = probe.length
+    while (end - period >= 0 && probe.slice(end - period, end) === unit) {
+      count++
+      end -= period
+    }
+    if (count >= minRepeats && period * count >= minChars) return { period, count }
+  }
+  return undefined
 }
 
 /**
@@ -71,13 +110,16 @@ export function buildLoopGuardPrompt(reason: string, custom?: string) {
 }
 
 /**
- * Pure, framework-free loop detector. Events feed it tool calls, reasoning
- * deltas and summarizer loop flags. A detection schedules one pending
- * corrective prompt for the next outgoing model request of that session.
+ * Pure, framework-free loop detector. Events feed it tool calls, streaming
+ * reasoning/text fragments and summarizer loop flags.
+ *
+ * - Tool-call and summary loops schedule a nudge for the next model request.
+ * - In-stream reasoning/text repetition either interrupts the running
+ *   execution (when `config.interrupt` is true) or schedules a nudge.
  */
 export class LoopGuard {
   private readonly toolStates = new Map<string, ToolState>()
-  private readonly reasoningStates = new Map<string, ReasoningState>()
+  private readonly channelStates = new Map<string, ChannelState>()
   private readonly pending = new Map<string, LoopDetection>()
   private readonly lastDetectedAt = new Map<string, number>()
   private readonly detectedCount = new Map<string, number>()
@@ -95,65 +137,36 @@ export class LoopGuard {
     const count = previous && previous.id === id && previous.hash === hash ? previous.count + 1 : 1
     this.toolStates.set(sessionID, { id, hash, count })
     if (count >= this.config.toolRepeats) {
-      this.trigger(sessionID, "tool", `同一ツール「${id}」を同じ入力で${count}回連続呼び出し`)
+      this.trigger(sessionID, "tool", `同一ツール「${id}」を同じ入力で${count}回連続呼び出し`, "nudge")
     }
   }
 
   recordReasoning(sessionID: string, delta: string) {
-    if (!this.config.enabled || !sessionID || !delta) return
-    const now = this.now()
-    let state = this.reasoningStates.get(sessionID)
-    if (!state) {
-      state = { text: "", checkedLength: 0, lastCheckedAt: 0 }
-      this.reasoningStates.set(sessionID, state)
-    }
-    state.text += delta
-    if (state.text.length > this.config.reasoningMaxChars) {
-      state.text = state.text.slice(state.text.length - this.config.reasoningMaxChars)
-      state.checkedLength = Math.min(state.checkedLength, state.text.length)
-    }
-    const window = this.config.reasoningWindowChars
-    const minLength = window * this.config.reasoningRepeats
-    if (state.text.length < minLength) return
-    // Throttle scans: at most every 300ms and only after meaningful growth.
-    if (state.lastCheckedAt && now - state.lastCheckedAt < 300) return
-    if (
-      state.lastCheckedAt &&
-      state.text.length - state.checkedLength < Math.max(20, Math.floor(window / 2))
-    ) {
-      return
-    }
-    state.lastCheckedAt = now
-    state.checkedLength = state.text.length
+    this.recordStream(sessionID, "reasoning", delta)
+  }
 
-    const normalized = state.text.toLowerCase().replace(/\s+/g, " ")
-    if (normalized.length < minLength) return
-    const tail = normalized.slice(-window)
-    let count = 0
-    let position = 0
-    while (position < normalized.length) {
-      const index = normalized.indexOf(tail, position)
-      if (index < 0) break
-      count++
-      position = index + window
-    }
-    if (count >= this.config.reasoningRepeats) {
-      this.trigger(sessionID, "reasoning", `思考で同じ内容を繰り返している（${count}回）`)
-    }
+  recordText(sessionID: string, delta: string) {
+    this.recordStream(sessionID, "text", delta)
   }
 
   startReasoning(sessionID: string) {
-    this.reasoningStates.delete(sessionID)
+    this.channelStates.delete(channelKey(sessionID, "reasoning"))
+  }
+
+  startText(sessionID: string) {
+    this.channelStates.delete(channelKey(sessionID, "text"))
   }
 
   flagSummary(sessionID: string) {
     if (!this.config.enabled) return
-    this.trigger(sessionID, "summary", "要約モデルが思考のループを検出")
+    this.trigger(sessionID, "summary", "要約モデルが思考のループを検出", "nudge")
   }
 
   resetTurn(sessionID: string) {
     this.toolStates.delete(sessionID)
-    this.reasoningStates.delete(sessionID)
+    for (const channel of ["reasoning", "text"] as const) {
+      this.channelStates.delete(channelKey(sessionID, channel))
+    }
   }
 
   consumePending(sessionID: string): LoopDetection | undefined {
@@ -168,7 +181,79 @@ export class LoopGuard {
     return this.pending.get(sessionID)
   }
 
-  private trigger(sessionID: string, kind: LoopKind, detail: string) {
+  private recordStream(sessionID: string, channel: StreamChannel, delta: string) {
+    if (!this.config.enabled || !sessionID || !delta) return
+    const now = this.now()
+    const key = channelKey(sessionID, channel)
+    let state = this.channelStates.get(key)
+    if (!state) {
+      state = { text: "", checkedLength: 0, lastCheckedAt: 0 }
+      this.channelStates.set(key, state)
+    }
+    state.text += delta
+    if (state.text.length > this.config.reasoningMaxChars) {
+      state.text = state.text.slice(state.text.length - this.config.reasoningMaxChars)
+      state.checkedLength = Math.min(state.checkedLength, state.text.length)
+    }
+    // Throttle scans: at most every 300ms and only after meaningful growth.
+    if (state.lastCheckedAt && now - state.lastCheckedAt < 300) return
+    if (state.lastCheckedAt && state.text.length - state.checkedLength < 8) return
+    state.lastCheckedAt = now
+    state.checkedLength = state.text.length
+
+    const normalized = normalizeStreamText(state.text)
+    const isText = channel === "text"
+    const label = isText ? "出力" : "思考"
+    const kind: LoopKind = isText ? "text" : "reasoning"
+    const action: LoopAction = this.config.interrupt ? "interrupt" : "nudge"
+
+    // 1. Short repeating pattern (same token/phrase over and over).
+    const tokenMinRepeats = isText ? Math.max(this.config.tokenRepeats, 12) : this.config.tokenRepeats
+    const tokenMinChars = isText ? Math.max(96, tokenMinRepeats * 4) : 32
+    const tokenLoop = findRepeatedSuffix(normalized, {
+      maxPeriod: 80,
+      minRepeats: tokenMinRepeats,
+      minChars: tokenMinChars,
+      ignorePurePunctuation: isText,
+    })
+    if (tokenLoop) {
+      this.trigger(
+        sessionID,
+        kind,
+        `${label}で同じトークン列を繰り返している（${tokenLoop.period}文字パターンを${tokenLoop.count}回）`,
+        action,
+      )
+      return
+    }
+
+    // 2. Longer repeated window (same sentence/paragraph repeated).
+    const window = this.config.reasoningWindowChars
+    const repeatCount = this.config.reasoningRepeats
+    if (normalized.length < window * repeatCount) return
+    const tail = normalized.slice(-window)
+    // Ignore decorative separators in visible output (e.g. "=====...").
+    if (isText && !/[\p{L}\p{N}]/u.test(tail)) return
+    let count = 0
+    let position = 0
+    while (position < normalized.length) {
+      const index = normalized.indexOf(tail, position)
+      if (index < 0) break
+      count++
+      position = index + window
+    }
+    if (count >= repeatCount) {
+      this.trigger(sessionID, kind, `${label}で同じ内容を繰り返している（${count}回）`, action)
+    }
+  }
+
+  private clearSessionState(sessionID: string) {
+    this.toolStates.delete(sessionID)
+    for (const channel of ["reasoning", "text"] as const) {
+      this.channelStates.delete(channelKey(sessionID, channel))
+    }
+  }
+
+  private trigger(sessionID: string, kind: LoopKind, detail: string, action: LoopAction) {
     const now = this.now()
     const last = this.lastDetectedAt.get(sessionID) ?? 0
     if (last && now - last < this.config.cooldownMs) return
@@ -176,10 +261,10 @@ export class LoopGuard {
     if (total >= this.config.maxPerSession) return
     this.lastDetectedAt.set(sessionID, now)
     this.detectedCount.set(sessionID, total + 1)
-    const detection: LoopDetection = { kind, detail, at: now }
-    this.pending.set(sessionID, detection)
-    this.toolStates.delete(sessionID)
-    this.reasoningStates.delete(sessionID)
+    const detection: LoopDetection = { kind, detail, at: now, action }
+    if (action === "nudge") this.pending.set(sessionID, detection)
+    else this.pending.delete(sessionID)
+    this.clearSessionState(sessionID)
     this.onDetect(sessionID, detection)
   }
 }
